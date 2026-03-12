@@ -1,0 +1,227 @@
+# ═══════════════════════════════════════════════════════════════
+# SOC Platform — Phase 1 Docker Compose
+# Architecture: NO FILEBEAT — Vector is the central log pipeline
+#
+# Log Collection Methods:
+#   1. Agent-Based    → Wazuh agents (1514/tcp secure)
+#   2. Syslog Fwd     → Network/security devices (514/udp+tcp)
+#   3. File-Based     → Vector reads app/DB logs from shared volumes
+#   4. HTTP/API-Based → Vector HTTP source for REST API log push
+#   5. Wazuh Wodles   → Wazuh command-based log pull (API polling)
+#
+# Pipeline: Sources → Vector (normalize) → OpenSearch + Wazuh
+# ═══════════════════════════════════════════════════════════════
+
+services:
+
+  # ── OpenSearch (single-node) ────────────────────────────
+  opensearch:
+    image: opensearchproject/opensearch:2.19.1
+    container_name: soc-opensearch
+    environment:
+      - discovery.type=single-node
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=${OPENSEARCH_PASSWORD:-S0cPl@tform#2026!}
+      - bootstrap.memory_lock=true
+      - "OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m"
+      - plugins.security.ssl.http.enabled=true
+      - plugins.security.disabled=false
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+      nofile:
+        soft: 65536
+        hard: 65536
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    ports:
+      - "9200:9200"
+      - "9600:9600"
+    networks:
+      - soc-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sku admin:${OPENSEARCH_PASSWORD:-S0cPl@tform#2026!} https://localhost:9200/_cluster/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  # ── OpenSearch Dashboards (debugging/visualization) ─────
+  opensearch-dashboards:
+    image: opensearchproject/opensearch-dashboards:2.19.1
+    container_name: soc-opensearch-dashboards
+    environment:
+      - OPENSEARCH_HOSTS=["https://opensearch:9200"]
+      - OPENSEARCH_USERNAME=admin
+      - OPENSEARCH_PASSWORD=${OPENSEARCH_PASSWORD:-S0cPl@tform#2026!}
+      - OPENSEARCH_SSL_VERIFICATIONMODE=none
+    volumes:
+      - ./opensearch-dashboards/opensearch_dashboards.yml:/usr/share/opensearch-dashboards/config/opensearch_dashboards.yml
+    ports:
+      - "5602:5601"
+    networks:
+      - soc-net
+    depends_on:
+      opensearch:
+        condition: service_healthy
+
+  # ── Wazuh Manager (NO FILEBEAT) ────────────────────────
+  # Filebeat is disabled via s6 service override.
+  # Vector handles all log ingestion to OpenSearch.
+  # Wazuh receives logs via:
+  #   - Agent secure connection (1514/tcp)
+  #   - Syslog forwarding (514/udp+tcp) from Vector
+  #   - Local file monitoring (localfile in ossec.conf)
+  #   - Wodle command-based API polling
+  wazuh-manager:
+    image: wazuh/wazuh-manager:4.9.2
+    container_name: soc-wazuh-manager
+    hostname: wazuh-manager
+    environment:
+      - API_USERNAME=${WAZUH_API_USER:-wazuh-wui}
+      - API_PASSWORD=${WAZUH_API_PASSWORD:-W@zuhAp1#Sec2026!}
+    volumes:
+      - wazuh-api-configuration:/var/ossec/api/configuration
+      - wazuh-etc:/var/ossec/etc
+      - wazuh-logs:/var/ossec/logs
+      - wazuh-queue:/var/ossec/queue
+      - wazuh-var-multigroups:/var/ossec/var/multigroups
+      - wazuh-integrations:/var/ossec/integrations
+      - wazuh-active-response:/var/ossec/active-response/bin
+      - wazuh-agentless:/var/ossec/agentless
+      - wazuh-wodles:/var/ossec/wodles
+      # Mount custom config + rules
+      - ./wazuh/ossec.conf:/wazuh-config-mount/etc/ossec.conf:ro
+      - ./wazuh/rules/local_rules.xml:/var/ossec/etc/rules/local_rules.xml:ro
+      - ./wazuh/decoders/local_decoder.xml:/var/ossec/etc/decoders/local_decoder.xml:ro
+      # Provide ar.conf for active-response subsystem
+      - ./wazuh/shared/ar.conf:/var/ossec/etc/shared/ar.conf
+      # Disable internal Filebeat — replace its run script with a no-op
+      - ./wazuh/disable-filebeat.sh:/var/ossec/data_tmp/bin/filebeat:ro
+    ports:
+      - "1514:1514/tcp"        # Agent secure connection
+      - "1515:1515"            # Agent enrollment
+      - "514:514/udp"          # Syslog receiver (UDP)
+      - "514:514/tcp"          # Syslog receiver (TCP)
+      - "55000:55000"          # Wazuh API
+    networks:
+      - soc-net
+    depends_on:
+      opensearch:
+        condition: service_healthy
+
+  # ── Vector (CENTRAL LOG PIPELINE) ──────────────────────
+  # Replaces Filebeat entirely. Handles:
+  #   - HTTP source: apps push logs via REST
+  #   - File source: tail app logs, DB audit logs
+  #   - Syslog source: receive from network devices
+  #   - Normalize all logs to standard schema
+  #   - Sink to OpenSearch (indexing + search)
+  #   - Sink to Wazuh (rule evaluation + alerting)
+  vector:
+    image: timberio/vector:0.43.1-debian
+    container_name: soc-vector
+    command: ["--config", "/etc/vector/vector.toml"]
+    environment:
+      - OPENSEARCH_USER=${OPENSEARCH_USER:-admin}
+      - OPENSEARCH_PASSWORD=${OPENSEARCH_PASSWORD:-S0cPl@tform#2026!}
+    volumes:
+      - ./vector/vector.toml:/etc/vector/vector.toml:ro
+      - mock-bank-logs:/var/log/mock-bank          # App log files
+      - vector-spool:/var/lib/vector               # Disk buffer
+      - wazuh-logs:/var/log/wazuh-alerts:ro        # Wazuh alert output
+    ports:
+      - "8686:8686"    # HTTP log intake
+      - "9514:9514"    # Syslog intake (network devices → Vector)
+    networks:
+      - soc-net
+    depends_on:
+      opensearch:
+        condition: service_healthy
+      wazuh-manager:
+        condition: service_started
+
+  # ── RabbitMQ (message queue for Phase 2) ────────────────
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    container_name: soc-rabbitmq
+    environment:
+      - RABBITMQ_DEFAULT_USER=${RABBITMQ_USER:-soc_user}
+      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASSWORD:-soc_pass_secure}
+      - RABBITMQ_DEFAULT_VHOST=/
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    networks:
+      - soc-net
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ── Mock Log Generator ─────────────────────────────────
+  mock-generator:
+    build:
+      context: ./mock-generator
+      dockerfile: Dockerfile
+    container_name: soc-mock-generator
+    environment:
+      - VECTOR_HTTP_URL=http://vector:8686
+      - LOG_FILE_PATH=/var/log/mock-bank/events.log
+      - MOCK_GENERATOR_PORT=8000
+    volumes:
+      - mock-bank-logs:/var/log/mock-bank
+    ports:
+      - "8000:8000"
+    networks:
+      - soc-net
+    depends_on:
+      - vector
+
+  # ── Alert API ──────────────────────────────────────────
+  alert-api:
+    build:
+      context: ./alert-api
+      dockerfile: Dockerfile
+    container_name: soc-alert-api
+    env_file:
+      - .env
+    environment:
+      - OPENSEARCH_HOST=opensearch
+      - OPENSEARCH_PORT=9200
+      - ALERT_API_PORT=8001
+    ports:
+      - "8001:8001"
+    networks:
+      - soc-net
+    depends_on:
+      opensearch:
+        condition: service_healthy
+
+# ── Volumes ──────────────────────────────────────────────
+volumes:
+  opensearch-data:
+    driver: local
+  wazuh-api-configuration:
+  wazuh-etc:
+  wazuh-logs:
+  wazuh-queue:
+  wazuh-var-multigroups:
+  wazuh-integrations:
+  wazuh-active-response:
+  wazuh-agentless:
+  wazuh-wodles:
+  rabbitmq-data:
+    driver: local
+  mock-bank-logs:
+    driver: local
+  vector-spool:
+    driver: local
+
+# ── Network ──────────────────────────────────────────────
+networks:
+  soc-net:
+    driver: bridge

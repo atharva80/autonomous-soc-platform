@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+venv/
+.env
+
+# Docker volumes / data
+opensearch-data/
+wazuh-data/
+
+# OS
+.DS_Store
+*.swp
+
+# Logs / temp
+*.log
+/tmp/

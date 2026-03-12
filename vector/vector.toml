@@ -1,0 +1,164 @@
+# ════════════════════════════════════════════════════════════════
+# Vector Configuration — SOC Platform Phase 1
+# CENTRAL LOG PIPELINE (replaces Filebeat entirely)
+# ════════════════════════════════════════════════════════════════
+
+# ═══════════ SOURCES ═══════════
+
+[sources.http_logs]
+type = "http_server"
+address = "0.0.0.0:8686"
+encoding = "json"
+strict_path = false
+
+[sources.file_app_logs]
+type = "file"
+include = ["/var/log/mock-bank/*.log"]
+read_from = "beginning"
+fingerprint.strategy = "device_and_inode"
+
+[sources.syslog_udp]
+type = "syslog"
+address = "0.0.0.0:9514"
+mode = "udp"
+
+[sources.wazuh_alerts_file]
+type = "file"
+include = ["/var/log/wazuh-alerts/alerts/alerts.json"]
+read_from = "beginning"
+fingerprint.strategy = "device_and_inode"
+
+# ═══════════ TRANSFORMS ═══════════
+
+[transforms.parse_app_logs]
+type = "remap"
+inputs = ["file_app_logs"]
+drop_on_error = true
+source = '''
+msg = string!(.message)
+. = parse_json!(msg)
+.collection_method = "file_app"
+'''
+
+[transforms.tag_http_logs]
+type = "remap"
+inputs = ["http_logs"]
+source = '''
+.collection_method = "http_api"
+'''
+
+[transforms.tag_syslog]
+type = "remap"
+inputs = ["syslog_udp"]
+source = '''
+.collection_method = "syslog_network"
+'''
+
+[transforms.merge_all]
+type = "remap"
+inputs = ["tag_http_logs", "parse_app_logs", "tag_syslog"]
+source = '''
+. = .
+'''
+
+[transforms.normalize]
+type = "remap"
+inputs = ["merge_all"]
+source = '''
+if !exists(.timestamp) { .timestamp = now() }
+if !exists(.host) { .host = "unknown" }
+if !exists(.service) { .service = "unknown" }
+if !exists(.user) { .user = "unknown" }
+if !exists(.source_ip) { .source_ip = "0.0.0.0" }
+if !exists(.message) { .message = "no message" }
+if !exists(.collection_method) { .collection_method = "unknown" }
+
+if exists(.event) {
+  if exists(.event.type) { .event_type = .event.type }
+  if exists(.event.severity) { .event_severity = .event.severity }
+}
+if !exists(.event_type) { .event_type = "unknown" }
+if !exists(.event_severity) { .event_severity = "info" }
+
+.metadata.ingested_at = now()
+.metadata.pipeline = "vector"
+.metadata.collection_method = .collection_method
+
+sev = downcase(to_string(.event_severity) ?? "info")
+if includes(["critical", "crit", "fatal", "emergency"], sev) {
+  .severity_score = 5
+} else if includes(["high", "error", "err"], sev) {
+  .severity_score = 4
+} else if includes(["medium", "warning", "warn"], sev) {
+  .severity_score = 3
+} else if includes(["low", "notice"], sev) {
+  .severity_score = 2
+} else {
+  .severity_score = 1
+}
+'''
+
+[transforms.wazuh_format]
+type = "remap"
+inputs = ["normalize"]
+source = '''
+.raw_message = encode_json(.)
+'''
+
+[transforms.parse_wazuh_alerts]
+type = "remap"
+inputs = ["wazuh_alerts_file"]
+drop_on_error = true
+source = '''
+  . = parse_json!(string!(.message))
+  .collection_method = "wazuh_alert"
+  if !exists(.timestamp) { .timestamp = now() }
+'''
+
+# ═══════════ SINKS ═══════════
+
+[sinks.opensearch_logs]
+type = "elasticsearch"
+inputs = ["normalize"]
+endpoints = ["https://opensearch:9200"]
+api_version = "v8"
+bulk.index = "soc-logs"
+auth.strategy = "basic"
+auth.user = "${OPENSEARCH_USER}"
+auth.password = "${OPENSEARCH_PASSWORD}"
+tls.verify_certificate = false
+
+[sinks.opensearch_alerts]
+type = "elasticsearch"
+inputs = ["normalize"]
+endpoints = ["https://opensearch:9200"]
+api_version = "v8"
+bulk.index = "alerts_index"
+auth.strategy = "basic"
+auth.user = "${OPENSEARCH_USER}"
+auth.password = "${OPENSEARCH_PASSWORD}"
+tls.verify_certificate = false
+
+[sinks.opensearch_wazuh_alerts]
+type = "elasticsearch"
+inputs = ["parse_wazuh_alerts"]
+endpoints = ["https://opensearch:9200"]
+api_version = "v8"
+bulk.index = "wazuh-alerts"
+auth.strategy = "basic"
+auth.user = "${OPENSEARCH_USER}"
+auth.password = "${OPENSEARCH_PASSWORD}"
+tls.verify_certificate = false
+
+[sinks.wazuh_syslog]
+type = "socket"
+inputs = ["wazuh_format"]
+address = "wazuh-manager:514"
+mode = "udp"
+encoding.codec = "json"
+
+[sinks.console_debug]
+type = "console"
+inputs = ["normalize"]
+encoding.codec = "json"
+target = "stdout"

@@ -1,0 +1,89 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Incident Object",
+  "description": "Schema for incidents stored in OpenSearch incidents_index (Phase 2)",
+  "type": "object",
+  "required": ["incident_id", "created_at", "entities", "timeline", "risk_score"],
+  "properties": {
+    "incident_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Unique incident identifier"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "entities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["user", "host", "ip", "asset", "session"]
+          },
+          "value": { "type": "string" },
+          "role": {
+            "type": "string",
+            "enum": ["attacker", "victim", "lateral", "unknown"]
+          }
+        }
+      },
+      "description": "Entities involved in the incident"
+    },
+    "timeline": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "timestamp": { "type": "string", "format": "date-time" },
+          "event_type": { "type": "string" },
+          "description": { "type": "string" },
+          "alert_id": { "type": "string" }
+        }
+      },
+      "description": "Ordered list of events in this incident"
+    },
+    "mitre": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "MITRE ATT&CK technique IDs observed"
+    },
+    "risk_score": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Composite risk score (0-100)"
+    },
+    "confidence": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Confidence score (0.0-1.0)"
+    },
+    "cve_matches": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "cve_id": { "type": "string" },
+          "severity": { "type": "string" },
+          "exploit_available": { "type": "boolean" }
+        }
+      }
+    },
+    "recommended_actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "action": { "type": "string" },
+          "priority": { "type": "integer" },
+          "description": { "type": "string" },
+          "requires_approval": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

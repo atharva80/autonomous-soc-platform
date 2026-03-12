@@ -1,0 +1,40 @@
+<!--
+  Custom JSON decoder for SOC Platform logs from Vector.
+  Decodes JSON events and extracts relevant fields.
+
+  Handles 3 formats:
+    1. Pure JSON (from localfile json format): {"event_type":...}
+    2. Syslog-wrapped JSON (from remoted/syslog): ...prefix... {"event_type":...}
+    3. Vector socket-encoded JSON with nested raw_message
+-->
+
+<!-- Decoder for pure JSON events (file-based collection) -->
+<decoder name="soc-json">
+  <prematch>^{</prematch>
+  <plugin_decoder>JSON_Decoder</plugin_decoder>
+</decoder>
+
+<decoder name="soc-json-child">
+  <parent>soc-json</parent>
+  <plugin_decoder>JSON_Decoder</plugin_decoder>
+</decoder>
+
+<!-- Decoder for syslog-wrapped JSON (events arriving via UDP/TCP syslog) -->
+<!-- Matches any log line containing {"event_type" after some syslog prefix -->
+<decoder name="soc-syslog-json">
+  <prematch>event_type</prematch>
+  <regex offset="after_prematch">(\S+)</regex>
+  <plugin_decoder>JSON_Decoder</plugin_decoder>
+  <order>event_type</order>
+</decoder>
+
+<!-- Decoder for Vector encoded JSON that wraps original event in raw_message -->
+<decoder name="soc-vector-wrapped">
+  <prematch>{"raw_message":</prematch>
+  <plugin_decoder>JSON_Decoder</plugin_decoder>
+</decoder>
+
+<decoder name="soc-vector-wrapped-child">
+  <parent>soc-vector-wrapped</parent>
+  <plugin_decoder>JSON_Decoder</plugin_decoder>
+</decoder>
